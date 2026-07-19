@@ -89,7 +89,7 @@ Do not invent filters — leave a field out if the user didn't say it.`
 
 func (c *gcpClient) Rewrite(ctx context.Context, userQuery string) (string, error) {
 	cfg := &genai.GenerateContentConfig{
-		SystemInstruction: genai.NewContentFromText(rewriteSystemPrompt, genai.RoleUser),
+		SystemInstruction: genai.NewContentFromText(rewriteSystemPrompt, genai.RoleModel),
 		ResponseMIMEType:  "application/json",
 	}
 	resp, err := c.gen.Models.GenerateContent(ctx, c.genModel, genai.Text(userQuery), cfg)
