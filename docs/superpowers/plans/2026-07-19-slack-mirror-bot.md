@@ -4,9 +4,11 @@
 
 **Goal:** Extend `slack-mirror serve` so team members can query mirrored Slack history in plain English via @mention or DM, receiving verbatim messages with re-attached files.
 
-**Architecture:** Everything runs in the existing `serve` process. Adds an embedder (Vertex embeddings → sqlite-vec table), a query engine (Gemini query rewrite → parallel FTS5 + vector retrieval → RRF fusion → hydration), and a bot handler (app_mention / message.im / block_actions on the same Socket Mode connection). Bot's own posts filtered from mirroring. Behind a `BOT_ENABLED` feature flag.
+**Architecture:** Everything runs in the existing `serve` process. Adds an embedder (Vertex embeddings → vec1 virtual table + sidecar meta), a query engine (Gemini query rewrite → parallel FTS5 + vector retrieval → RRF fusion → hydration), and a bot handler (app_mention / message.im / block_actions on the same Socket Mode connection). Bot's own posts filtered from mirroring. Behind a `BOT_ENABLED` feature flag.
 
-**Tech Stack:** Go 1.22+, `ncruces/go-sqlite3` (replaces `modernc.org/sqlite`) with `sqlite-vec` extension for vector KNN, `cloud.google.com/go/vertexai/genai` for Gemini query rewrite and text-embedding-004, existing `slack-go/slack` + `socketmode`, `pressly/goose/v3` migrations.
+**Tech Stack:** Go 1.22+, `ncruces/go-sqlite3` (replaces `modernc.org/sqlite`) with its bundled `ext/vec1` extension for vector KNN, `google.golang.org/genai` (Vertex AI backend) for Gemini query rewrite and text-embedding-004, existing `slack-go/slack` + `socketmode`, `pressly/goose/v3` migrations.
+
+**Note (post-implementation):** Two of the sub-task code sketches below (Task 2 `sqlite-vec` and Task 8 `cloud.google.com/go/vertexai/genai`) turned out to be incompatible with the pinned versions of their upstream deps. Both were replaced in-flight with the alternatives listed in Tech Stack above; sub-task headers document each pivot and the actual shipped code lives in commits `5877cbd` (vec1 pivot) and `c053cbe` (SDK swap). The narrower Task 2 header/spec has been updated to match; Task 8's original sketch is preserved for historical context.
 
 **Design spec:** `docs/superpowers/specs/2026-07-19-slack-mirror-bot-design.md`
 
@@ -27,7 +29,7 @@
 - Modify: `internal/sqlitestore/migrate.go:16` (goose dialect name — may need to change)
 - Test: existing `internal/sqlitestore/*_test.go` files (must all still pass)
 
-Rationale: prerequisite for `sqlite-vec`. Both drivers implement `database/sql`, so only the import + DSN prefix + goose dialect change.
+Rationale: prerequisite for the `vec1` vector KNN extension (see Task 2 for why not `sqlite-vec`). Both drivers implement `database/sql`, so only the import + DSN prefix + goose dialect change.
 
 - [ ] **Step 1: Baseline the current test suite**
 
@@ -751,6 +753,8 @@ git commit -m "feat(dispatch): skip bot's own messages (anti-mirror filter)"
 - Create: `internal/vertex/client_test.go`
 
 Rationale: wrap the Vertex GenAI SDK behind a narrow interface so embedder and query engine can be unit-tested without hitting the real API.
+
+**Note (post-implementation):** the code sketches below use `cloud.google.com/go/vertexai/genai`. That package is now deprecated and has no embeddings API. The shipped implementation switched to `google.golang.org/genai` (Vertex AI backend) — same narrow `Client` interface, different method paths (`client.Models.EmbedContent`, `client.Models.GenerateContent`, `genai.NewContentFromText`, `resp.Text()`). See commit `c053cbe` for the actual code. Downstream tasks are unaffected because the interface shape is preserved.
 
 - [ ] **Step 1: Add the Vertex Go SDK**
 

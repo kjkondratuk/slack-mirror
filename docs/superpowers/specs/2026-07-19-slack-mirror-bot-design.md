@@ -59,7 +59,7 @@ CREATE INDEX message_embedding_meta_channel_ts_idx ON message_embedding_meta(cha
 
 ### SQLite driver migration: `modernc.org/sqlite` → `ncruces/go-sqlite3`
 
-The codebase currently uses `modernc.org/sqlite` (pure-Go, no cgo). We swap to `ncruces/go-sqlite3` (also pure-Go, wasm-based, no cgo) because its `ext/vec1` module provides the vector KNN capability.
+The codebase (before this feature) used `modernc.org/sqlite` (pure-Go, no cgo). We swap to `ncruces/go-sqlite3` (also pure-Go, wasm-based, no cgo) because its `ext/vec1` module provides the vector KNN capability.
 
 - Both drivers implement `database/sql`. The change is the driver import, `sql.Open` driver name, and DSN prefix.
 - ncruces has native FTS5 support (`ext/fts5` module), so the existing full-text search continues to work.
@@ -258,19 +258,19 @@ IAM: VM SA `slack-mirror-prod@curonow-project.iam.gserviceaccount.com` needs `ro
 
 ## Dockerfile changes
 
-None. Both `ncruces/go-sqlite3` and its `sqlite-vec` binding are pure Go (wasm-compiled), so nothing new to bundle in the distroless image. The existing `Dockerfile` and `Dockerfile.litestream` are unchanged.
+None. Both `ncruces/go-sqlite3` and its bundled `ext/vec1` extension are pure Go (wasm-compiled), so nothing new to bundle in the distroless image. The existing `Dockerfile` and `Dockerfile.litestream` are unchanged.
 
 ## Scale considerations
 
 - **Embedding pipeline is async.** Storer pushes `(channel_id, ts)` to an in-process buffered channel; a dedicated goroutine drains in Vertex-batch-sized chunks with exponential backoff. If the queue backs up or Vertex is down, mirroring continues; embeddings just lag. Backfill sweeper at startup fills any gaps.
 - **Model version tracking.** The `model` column enables selective re-embedding when the embedding model is upgraded — a several-dollar op at 300k messages, not a several-day one.
-- **VM sizing.** With `sqlite-vec`, vectors live on disk; RAM stays proportional to SQLite page cache, not corpus. `e2-small` (2 GB) is comfortable well past 500k messages. Disk grows ~3.5 KB per message (vector + index overhead); the attached PD has plenty of headroom.
+- **VM sizing.** With `vec1`, vectors live on disk; RAM stays proportional to SQLite page cache, not corpus. `e2-small` (2 GB) is comfortable well past 500k messages. Disk grows ~3.5 KB per message (vector + index overhead); the attached PD has plenty of headroom.
 - **`pending_shares` growth.** ~45 rows steady-state (15 users × ~10 queries/day × 30% share × 24h TTL). Non-issue; cleaned lazily.
 
 ## Testing
 
 - **Unit:** query-rewrite JSON parser, RRF fusion, filter SQL builders, `pending_shares` TTL cleanup, verbatim-rendering block builder, anti-mirror filter. All pure or in-memory-SQLite. Vertex client mocked via a small interface.
-- **Integration:** embedder round-trip against a stubbed Vertex, verify vectors land and dedupe on re-run. Query pipeline against a seeded SQLite DB with known messages, assert top-3 for a set of golden queries. Delete-propagation test: delete a message, verify the explicit `DELETE FROM message_embeddings` executes and the vec0 row is gone (no FK cascade on virtual tables, so this must be code-driven).
+- **Integration:** embedder round-trip against a stubbed Vertex, verify vectors land and dedupe on re-run. Query pipeline against a seeded SQLite DB with known messages, assert top-3 for a set of golden queries. Delete-propagation test: delete a message, verify the explicit `DELETE FROM message_embeddings` (and matching `message_embedding_meta`) executes (no FK cascade on virtual tables, so this must be code-driven).
 - **Manual smoke matrix** (before flipping `BOT_ENABLED=true` in prod):
   1. DM query with clear semantic match.
   2. DM query with author filter.
