@@ -32,33 +32,33 @@ Failure isolation: query and embedding errors are per-request; the mirror event 
 
 Two new tables. No changes to existing tables.
 
-### `message_embeddings`
+### `message_embeddings` (sqlite-vec virtual table)
 
 ```sql
-CREATE TABLE message_embeddings (
-    channel_id  TEXT NOT NULL,
-    ts          TEXT NOT NULL,
-    model       TEXT NOT NULL,
-    embedded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    vector      BLOB NOT NULL,     -- 768 float32s, little-endian = 3072 bytes
-    PRIMARY KEY (channel_id, ts),
-    FOREIGN KEY (channel_id, ts) REFERENCES messages(channel_id, ts) ON DELETE CASCADE
+CREATE VIRTUAL TABLE message_embeddings USING vec0(
+    channel_id  TEXT partition key,
+    ts          TEXT,
+    model       TEXT,
+    embedded_at TEXT,
+    embedding   float[768]
 );
 ```
 
-- Vectors persisted as BLOB in the same SQLite DB. FK cascade means the storer's existing message-delete path needs no changes.
+- `sqlite-vec` gives indexed KNN (sub-10 ms across millions of vectors), disk-persisted, no rebuild-on-restart. Chosen to avoid a scaling wall.
+- Available in the `ext/vec1` module of `ncruces/go-sqlite3` (see driver migration below). Pure-Go, no C bundling.
+- Virtual tables don't honor SQL foreign keys. The storer's existing message-delete path gets one added line: `DELETE FROM message_embeddings WHERE channel_id=? AND ts=?`.
 - `model` lets us re-embed selectively when we upgrade the embedding model.
 
-### KNN via in-memory HNSW index
+### SQLite driver migration: `modernc.org/sqlite` → `ncruces/go-sqlite3`
 
-Nearest-neighbor search is done in Go by an in-memory HNSW index (`github.com/coder/hnsw`, pure Go), not by SQLite:
+The codebase currently uses `modernc.org/sqlite` (pure-Go, no cgo). To get `sqlite-vec`, we swap to `ncruces/go-sqlite3` (also pure-Go, wasm-based, no cgo).
 
-- **Why not `sqlite-vec`?** The codebase uses `modernc.org/sqlite` (pure-Go wasm-compiled SQLite, no cgo). It doesn't support loading C-side extensions like `sqlite-vec.so`. Switching drivers to enable it (e.g. `ncruces/go-sqlite3` or the cgo-based `mattn/go-sqlite3`) is a larger change than the vector index itself justifies right now.
-- **Startup:** load all `(channel_id, ts, vector)` rows, build the HNSW index. At 300k × 768-dim × float32 ≈ 900 MB — this drives the VM sizing story below.
-- **On write:** embedder inserts the row and calls `index.Add(vector, id)` in the same code path.
-- **On delete:** storer's delete path calls `index.Delete(id)` in the same transaction as the message delete. FK cascade handles the DB side.
-- **On restart:** index is rebuilt from scratch. Rebuild time at 300k ≈ 30–60 s; not on the request path.
-- **Trade-off vs sqlite-vec:** less RAM-efficient (all vectors in memory), same query latency (HNSW is sub-10 ms), no extension to bundle in the Dockerfile.
+- Both drivers implement `database/sql`; the change is mostly the driver import, `sql.Open` driver name, and DSN prefix.
+- ncruces has native FTS5 support (`ext/fts5` module), so the existing full-text search continues to work.
+- Litestream is unaffected — it operates on the raw SQLite file, not through Go.
+- Migration is a one-time change touching `internal/store/sqlite.go` (or equivalent) plus test-suite pass to verify parity on migrations, upserts, transactions, and FTS5.
+- Estimated effort: half a day for the swap + careful test-suite validation.
+- Any storer helper that assumes modernc-specific behavior gets pinned down during the migration. Anything driver-neutral (which should be most of it) is untouched.
 
 ### `pending_shares`
 
@@ -101,8 +101,9 @@ Slack event
   ▼
 [4] Two parallel retrievals, both filtered by author/channel/date in SQL:
       • FTS5:    SELECT ... FROM messages_fts   MATCH ? ORDER BY rank LIMIT 30
-      • Vector:  embed query via Vertex, hnswIndex.Search(vector, k=100),
-                 hydrate hits, apply author/channel/date filters, keep top 30
+      • Vector:  embed query via Vertex, SELECT ... FROM message_embeddings
+                 WHERE embedding MATCH ? AND k = 100, then hydrate hits, apply
+                 author/channel/date filters, keep top 30
   │
   ▼
 [5] Reciprocal Rank Fusion (k=60), dedupe by (channel_id, ts)
@@ -139,9 +140,10 @@ Latency budget: ~1 s wall-clock. Slack wants event acks within 3 s; we ack in st
 | Scope | Why |
 |---|---|
 | `chat:write` | Post DM responses, shared-to-channel messages, file re-uploads |
-| `chat:write.public` | "Share to Channel" may target any channel; simpler than restricting |
 | `im:history` | Receive `message.im` events |
 | `im:write` | Open DM channels with users who haven't DM'd first |
+
+The bot posts only into channels where it is already a member (matching its search scope). No `chat:write.public` needed — "Share to Channel" targets the same channel where the @mention originated, and the bot is by definition a member there.
 
 ### New event subscriptions
 
@@ -164,7 +166,6 @@ oauth_config:
     bot:
       # ... existing scopes ...
       - chat:write
-      - chat:write.public
       - im:history
       - im:write
 settings:
@@ -245,19 +246,19 @@ IAM: VM SA `slack-mirror-prod@curonow-project.iam.gserviceaccount.com` needs `ro
 
 ## Dockerfile changes
 
-None. Vector index is pure Go (`github.com/coder/hnsw`), so nothing new to bundle in the distroless image. The existing `Dockerfile` and `Dockerfile.litestream` are unchanged.
+None. Both `ncruces/go-sqlite3` and its `sqlite-vec` binding are pure Go (wasm-compiled), so nothing new to bundle in the distroless image. The existing `Dockerfile` and `Dockerfile.litestream` are unchanged.
 
 ## Scale considerations
 
 - **Embedding pipeline is async.** Storer pushes `(channel_id, ts)` to an in-process buffered channel; a dedicated goroutine drains in Vertex-batch-sized chunks with exponential backoff. If the queue backs up or Vertex is down, mirroring continues; embeddings just lag. Backfill sweeper at startup fills any gaps.
 - **Model version tracking.** The `model` column enables selective re-embedding when the embedding model is upgraded — a several-dollar op at 300k messages, not a several-day one.
-- **VM sizing.** With in-memory HNSW, RAM scales linearly with corpus size: ~3 KB per message + HNSW overhead. `e2-small` (2 GB) fits ~200k messages comfortably; `e2-medium` (4 GB) fits ~500k; `e2-standard-2` (8 GB) fits ~1M+. Bumping is a Terraform one-liner in the deploy repo. Not a design change.
+- **VM sizing.** With `sqlite-vec`, vectors live on disk; RAM stays proportional to SQLite page cache, not corpus. `e2-small` (2 GB) is comfortable well past 500k messages. Disk grows ~3.5 KB per message (vector + index overhead); the attached PD has plenty of headroom.
 - **`pending_shares` growth.** ~45 rows steady-state (15 users × ~10 queries/day × 30% share × 24h TTL). Non-issue; cleaned lazily.
 
 ## Testing
 
 - **Unit:** query-rewrite JSON parser, RRF fusion, filter SQL builders, `pending_shares` TTL cleanup, verbatim-rendering block builder, anti-mirror filter. All pure or in-memory-SQLite. Vertex client mocked via a small interface.
-- **Integration:** embedder round-trip against a stubbed Vertex, verify vectors land and dedupe on re-run. Query pipeline against a seeded SQLite DB with known messages, assert top-3 for a set of golden queries. Delete-cascade test: delete a message, verify `message_embeddings` row also gone.
+- **Integration:** embedder round-trip against a stubbed Vertex, verify vectors land and dedupe on re-run. Query pipeline against a seeded SQLite DB with known messages, assert top-3 for a set of golden queries. Delete-propagation test: delete a message, verify the explicit `DELETE FROM message_embeddings` executes and the vec0 row is gone (no FK cascade on virtual tables, so this must be code-driven).
 - **Manual smoke matrix** (before flipping `BOT_ENABLED=true` in prod):
   1. DM query with clear semantic match.
   2. DM query with author filter.
