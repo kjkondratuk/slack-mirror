@@ -32,33 +32,41 @@ Failure isolation: query and embedding errors are per-request; the mirror event 
 
 Two new tables. No changes to existing tables.
 
-### `message_embeddings` (sqlite-vec virtual table)
+### `message_embeddings` (vec1 virtual table) + `message_embedding_meta` (sidecar)
+
+`vec1` is an experimental vector-KNN SQLite extension maintained by the SQLite team and bundled by `ncruces/go-sqlite3` at `ext/vec1`. Its virtual-table module has a **fixed schema** (rowid + vector), so we pair it with a sidecar table for the message pointer / model / timestamp metadata:
 
 ```sql
-CREATE VIRTUAL TABLE message_embeddings USING vec0(
-    channel_id  TEXT partition key,
-    ts          TEXT,
-    model       TEXT,
-    embedded_at TEXT,
-    embedding   float[768]
+CREATE VIRTUAL TABLE message_embeddings USING vec1;
+-- vec1 exposes: rowid INTEGER, vector BLOB. No inline columns.
+
+CREATE TABLE message_embedding_meta (
+    rowid       INTEGER PRIMARY KEY,
+    channel_id  TEXT NOT NULL,
+    ts          TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    embedded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (channel_id, ts)
 );
+CREATE INDEX message_embedding_meta_channel_ts_idx ON message_embedding_meta(channel_id, ts);
 ```
 
-- `sqlite-vec` gives indexed KNN (sub-10 ms across millions of vectors), disk-persisted, no rebuild-on-restart. Chosen to avoid a scaling wall.
-- Available in the `ext/vec1` module of `ncruces/go-sqlite3` (see driver migration below). Pure-Go, no C bundling.
-- Virtual tables don't honor SQL foreign keys. The storer's existing message-delete path gets one added line: `DELETE FROM message_embeddings WHERE channel_id=? AND ts=?`.
+- Indexed KNN via vec1's `WHERE vector MATCH ? AND k = ?` syntax (same shape as sqlite-vec), disk-persisted, no rebuild on restart. Chosen to avoid a scaling wall.
+- Virtual tables don't honor SQL foreign keys. The storer's message-delete path deletes from both `message_embeddings` and `message_embedding_meta` by looking up the rowid.
 - `model` lets us re-embed selectively when we upgrade the embedding model.
+
+**Why vec1 and not sqlite-vec:** the `asg017/sqlite-vec-go-bindings/ncruces` package (which the design initially planned around) hasn't been updated for the modern ncruces API — it relies on a `sqlite3.Binary` variable removed in ncruces v0.33+. `vec1` is functionally equivalent (indexed vector KNN in pure-Go SQLite) and integrates via the same per-connection `Register(*sqlite3.Conn)` pattern as FTS5.
 
 ### SQLite driver migration: `modernc.org/sqlite` → `ncruces/go-sqlite3`
 
-The codebase currently uses `modernc.org/sqlite` (pure-Go, no cgo). To get `sqlite-vec`, we swap to `ncruces/go-sqlite3` (also pure-Go, wasm-based, no cgo).
+The codebase currently uses `modernc.org/sqlite` (pure-Go, no cgo). We swap to `ncruces/go-sqlite3` (also pure-Go, wasm-based, no cgo) because its `ext/vec1` module provides the vector KNN capability.
 
-- Both drivers implement `database/sql`; the change is mostly the driver import, `sql.Open` driver name, and DSN prefix.
+- Both drivers implement `database/sql`. The change is the driver import, `sql.Open` driver name, and DSN prefix.
 - ncruces has native FTS5 support (`ext/fts5` module), so the existing full-text search continues to work.
+- Extensions (fts5, vec1) are wired via `driver.Open(dsn, func(c *sqlite3.Conn) error { … })` — one place, composable.
 - Litestream is unaffected — it operates on the raw SQLite file, not through Go.
-- Migration is a one-time change touching `internal/store/sqlite.go` (or equivalent) plus test-suite pass to verify parity on migrations, upserts, transactions, and FTS5.
+- Migration is a one-time change touching `internal/sqlitestore/sqlitestore.go` plus test-suite pass to verify parity on migrations, upserts, transactions, and FTS5.
 - Estimated effort: half a day for the swap + careful test-suite validation.
-- Any storer helper that assumes modernc-specific behavior gets pinned down during the migration. Anything driver-neutral (which should be most of it) is untouched.
 
 ### `pending_shares`
 
@@ -101,9 +109,13 @@ Slack event
   ▼
 [4] Two parallel retrievals, both filtered by author/channel/date in SQL:
       • FTS5:    SELECT ... FROM messages_fts   MATCH ? ORDER BY rank LIMIT 30
-      • Vector:  embed query via Vertex, SELECT ... FROM message_embeddings
-                 WHERE embedding MATCH ? AND k = 100, then hydrate hits, apply
-                 author/channel/date filters, keep top 30
+      • Vector:  embed query via Vertex,
+                 SELECT meta.channel_id, meta.ts, distance
+                 FROM message_embeddings e
+                 JOIN message_embedding_meta meta ON meta.rowid = e.rowid
+                 WHERE e.vector MATCH vec1_from_json(?) AND e.k = 100
+                 ORDER BY distance
+                 → hydrate hits, apply author/channel/date filters, keep top 30
   │
   ▼
 [5] Reciprocal Rank Fusion (k=60), dedupe by (channel_id, ts)

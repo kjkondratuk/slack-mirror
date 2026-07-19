@@ -100,23 +100,20 @@ EOF
 
 ---
 
-## Task 2: Wire `sqlite-vec` extension into the SQLite backend
+## Task 2: Wire `vec1` extension into the SQLite backend
 
 **Files:**
-- Modify: `go.mod` (via `go get`)
-- Modify: `internal/sqlitestore/sqlitestore.go` (register vec extension)
+- Modify: `internal/sqlitestore/sqlitestore.go` (register vec1 extension alongside fts5)
 - Test: `internal/sqlitestore/vec_test.go` (new)
 
-- [ ] **Step 1: Add the sqlite-vec Go binding for ncruces**
+**Note:** originally planned around `sqlite-vec` (asg017). Its Go bindings pin to ncruces v0.32.x via a removed `sqlite3.Binary` hook, so incompatible with the v0.35.2 we swapped to in Task 1. `ncruces/go-sqlite3/ext/vec1` is functionally equivalent (indexed vector KNN, maintained by the SQLite team, bundled by ncruces) and registers through the same per-connection callback pattern as FTS5. See `docs/superpowers/specs/2026-07-19-slack-mirror-bot-design.md` "Data model" for the schema shape.
 
-```bash
-go get github.com/asg017/sqlite-vec-go-bindings/ncruces
-go mod tidy
-```
+- [ ] **Step 1: Verify vec1 is available in the pinned ncruces version**
 
-Verify the version resolved is >= 0.1.6. If the package path resolves differently (upstream sometimes reorganizes), check `https://github.com/asg017/sqlite-vec/tree/main/bindings/go/ncruces` for the correct import path and adjust.
+Run: `go doc github.com/ncruces/go-sqlite3/ext/vec1`
+Expected: shows `Register(db *sqlite3.Conn) error`. No `go get` needed — ncruces already bundles this.
 
-- [ ] **Step 2: Write a failing test for vec0 availability**
+- [ ] **Step 2: Write a failing test for vec1 availability**
 
 Create `internal/sqlitestore/vec_test.go`:
 
@@ -129,7 +126,7 @@ import (
 	"testing"
 )
 
-func TestVecExtensionLoaded(t *testing.T) {
+func TestVec1ExtensionLoaded(t *testing.T) {
 	dir := t.TempDir()
 	st, err := New(filepath.Join(dir, "vec.db"))
 	if err != nil {
@@ -138,17 +135,24 @@ func TestVecExtensionLoaded(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
-	// Create a throwaway vec0 table; this only succeeds if the extension is loaded.
-	if _, err := st.db.ExecContext(ctx, `CREATE VIRTUAL TABLE t USING vec0(v float[4])`); err != nil {
-		t.Fatalf("CREATE VIRTUAL TABLE vec0 failed (extension not loaded?): %v", err)
+	// Create a throwaway vec1 table; only succeeds if extension is registered.
+	if _, err := st.db.ExecContext(ctx, `
+		CREATE VIRTUAL TABLE t USING vec1;
+		INSERT INTO t(cmd, vector) VALUES('rebuild', '{index:"flat"}');
+	`); err != nil {
+		t.Fatalf("CREATE/rebuild vec1 failed (extension not loaded?): %v", err)
 	}
-	if _, err := st.db.ExecContext(ctx, `INSERT INTO t (rowid, v) VALUES (1, '[1,2,3,4]')`); err != nil {
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO t (rowid, vector) VALUES (1, vec1_from_json('[1,2,3,4]'))`,
+	); err != nil {
 		t.Fatalf("insert vec row: %v", err)
 	}
 	var rowid int
 	var distance float64
 	err = st.db.QueryRowContext(ctx,
-		`SELECT rowid, distance FROM t WHERE v MATCH '[1,2,3,4]' AND k=1`).Scan(&rowid, &distance)
+		`SELECT rowid, distance FROM t
+		 WHERE vector MATCH vec1_from_json('[1,2,3,4]') AND k=1`,
+	).Scan(&rowid, &distance)
 	if err != nil {
 		t.Fatalf("KNN query: %v", err)
 	}
@@ -158,45 +162,42 @@ func TestVecExtensionLoaded(t *testing.T) {
 }
 ```
 
+If vec1's KNN syntax turns out to differ (e.g. requires a different `k` predicate or a different function name), adjust based on `go doc github.com/ncruces/go-sqlite3/ext/vec1` and the upstream test in `ncruces/go-sqlite3/ext/vec1/vec1_test.go`.
+
 - [ ] **Step 3: Run test to verify it fails**
 
-Run: `go test -run TestVecExtensionLoaded ./internal/sqlitestore/ -v`
-Expected: FAIL with `no such module: vec0` or similar (extension not yet registered).
+Run: `go test -run TestVec1ExtensionLoaded ./internal/sqlitestore/ -v`
+Expected: FAIL with `no such module: vec1` or similar (extension not yet registered).
 
-- [ ] **Step 4: Register sqlite-vec on each connection**
+- [ ] **Step 4: Register vec1 in the driver's per-connection callback**
 
-Modify `internal/sqlitestore/sqlitestore.go` — add import:
+Current `sqlitestore.go` (post-Task 1) has:
+
+```go
+db, err := driver.Open(dsn, func(c *sqlite3.Conn) error {
+    return fts5.Register(c)
+})
+```
+
+Extend it to also register vec1:
 
 ```go
 import (
-    // ... existing imports ...
-    sqlitevec "github.com/asg017/sqlite-vec-go-bindings/ncruces"
-    _ "github.com/ncruces/go-sqlite3/embed"
-    "github.com/ncruces/go-sqlite3/driver"
+    // ... existing ...
+    "github.com/ncruces/go-sqlite3/ext/vec1"
 )
-```
 
-Replace the current `sql.Open("sqlite3", dsn)` in `Open()` with a driver.Connector that registers the extension for every connection:
-
-```go
-// Register sqlite-vec's SQL functions and vec0 module on each connection
-// (ncruces driver supports per-connection hooks; sqlite-vec's Register uses them).
-connector, err := driver.Open(dsn, func(c *sqlite3.Conn) error {
-    return sqlitevec.Register(c)
+db, err := driver.Open(dsn, func(c *sqlite3.Conn) error {
+    if err := fts5.Register(c); err != nil {
+        return err
+    }
+    return vec1.Register(c)
 })
-if err != nil {
-    return nil, fmt.Errorf("open sqlite: %w", err)
-}
-db := sql.OpenDB(connector)
 ```
-
-Note: check the exact `sqlite-vec-go-bindings/ncruces` README for the current registration signature — it may be `sqlitevec.Register(c)` returning error, or `sqlitevec.Auto()` for automatic hookup. Use whichever the package exports.
-
-Add the `github.com/ncruces/go-sqlite3` import for the `sqlite3.Conn` type.
 
 - [ ] **Step 5: Run test to verify it passes**
 
-Run: `go test -run TestVecExtensionLoaded ./internal/sqlitestore/ -v`
+Run: `go test -run TestVec1ExtensionLoaded ./internal/sqlitestore/ -v`
 Expected: PASS.
 
 - [ ] **Step 6: Rerun full suite**
@@ -207,8 +208,8 @@ Expected: all pass.
 - [ ] **Step 7: Commit**
 
 ```bash
-git add go.mod go.sum internal/sqlitestore/sqlitestore.go internal/sqlitestore/vec_test.go
-git commit -m "feat(sqlite): register sqlite-vec extension on every connection"
+git add internal/sqlitestore/sqlitestore.go internal/sqlitestore/vec_test.go
+git commit -m "feat(sqlite): register vec1 extension for indexed vector KNN"
 ```
 
 ---
@@ -225,13 +226,25 @@ Create `internal/sqlitestore/migrations/0002_bot.sql`:
 
 ```sql
 -- +goose Up
-CREATE VIRTUAL TABLE message_embeddings USING vec0(
-    channel_id  TEXT partition key,
-    ts          TEXT,
-    model       TEXT,
-    embedded_at TEXT,
-    embedding   float[768]
+-- vec1 has a fixed schema (rowid + vector). Metadata lives in a sidecar.
+CREATE VIRTUAL TABLE message_embeddings USING vec1;
+
+-- +goose StatementBegin
+-- Configure vec1 to use the flat index (deterministic, no training needed).
+-- Idempotent: safe to run at startup even if the config already exists.
+INSERT INTO message_embeddings(cmd, vector) VALUES('rebuild', '{index:"flat"}');
+-- +goose StatementEnd
+
+CREATE TABLE message_embedding_meta (
+    rowid       INTEGER PRIMARY KEY,
+    channel_id  TEXT NOT NULL,
+    ts          TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    embedded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (channel_id, ts)
 );
+CREATE INDEX message_embedding_meta_channel_ts_idx
+    ON message_embedding_meta(channel_id, ts);
 
 CREATE TABLE pending_shares (
     id           TEXT PRIMARY KEY,
@@ -246,6 +259,8 @@ CREATE INDEX pending_shares_expires_idx ON pending_shares(expires_at);
 -- +goose Down
 DROP INDEX pending_shares_expires_idx;
 DROP TABLE pending_shares;
+DROP INDEX message_embedding_meta_channel_ts_idx;
+DROP TABLE message_embedding_meta;
 DROP TABLE message_embeddings;
 ```
 
@@ -263,23 +278,19 @@ func TestMigrationsCreateBotTables(t *testing.T) {
 	defer st.Close()
 
 	ctx := context.Background()
-	// message_embeddings must exist (registered under sqlite_master).
-	var name string
-	err = st.db.QueryRowContext(ctx,
-		`SELECT name FROM sqlite_master WHERE name='message_embeddings'`).Scan(&name)
-	if err != nil {
-		t.Fatalf("message_embeddings not created: %v", err)
-	}
-	// pending_shares must exist as a regular table.
-	err = st.db.QueryRowContext(ctx,
-		`SELECT name FROM sqlite_master WHERE type='table' AND name='pending_shares'`).Scan(&name)
-	if err != nil {
-		t.Fatalf("pending_shares not created: %v", err)
+	// All three tables must exist after migrations run.
+	for _, tbl := range []string{"message_embeddings", "message_embedding_meta", "pending_shares"} {
+		var name string
+		err = st.db.QueryRowContext(ctx,
+			`SELECT name FROM sqlite_master WHERE name=?`, tbl).Scan(&name)
+		if err != nil {
+			t.Fatalf("%s not created: %v", tbl, err)
+		}
 	}
 }
 ```
 
-Note: vec0 columns are dim-strict — 768-dim inserts are exercised in the embeddings tests (Task 9), which is the right place for that. This test just verifies migrations run.
+Note: vec1 vector inserts are exercised in the embeddings tests (Task 9). This test just verifies migrations run.
 
 - [ ] **Step 3: Run test to verify it passes**
 
@@ -978,12 +989,19 @@ func TestUpsertAndFetchEmbedding(t *testing.T) {
 	}
 	var n int
 	if err := st.db.QueryRowContext(ctx,
-		`SELECT count(*) FROM message_embeddings WHERE channel_id='C1' AND ts='1.0'`,
+		`SELECT count(*) FROM message_embedding_meta WHERE channel_id='C1' AND ts='1.0'`,
 	).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Errorf("expected 1 row after re-upsert, got %d", n)
+		t.Errorf("expected 1 meta row after re-upsert, got %d", n)
+	}
+	// vec1 table should have exactly one vector at that rowid.
+	if err := st.db.QueryRowContext(ctx, `SELECT count(*) FROM message_embeddings`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("expected 1 vec1 row after re-upsert, got %d", n)
 	}
 }
 
@@ -1031,9 +1049,13 @@ func TestDeleteMessageAlsoDeletesEmbedding(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	_ = st.db.QueryRowContext(ctx, `SELECT count(*) FROM message_embeddings WHERE channel_id='C1' AND ts='1.0'`).Scan(&n)
+	_ = st.db.QueryRowContext(ctx, `SELECT count(*) FROM message_embedding_meta WHERE channel_id='C1' AND ts='1.0'`).Scan(&n)
 	if n != 0 {
-		t.Errorf("embedding not deleted: %d rows", n)
+		t.Errorf("embedding meta not deleted: %d rows", n)
+	}
+	_ = st.db.QueryRowContext(ctx, `SELECT count(*) FROM message_embeddings`).Scan(&n)
+	if n != 0 {
+		t.Errorf("vec1 row not deleted: %d rows", n)
 	}
 }
 ```
@@ -1047,18 +1069,14 @@ package sqlitestore
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"math"
 
 	"github.com/kjkondratuk/slack-mirror/internal/model"
 )
 
-// vecBlob serializes vec0's expected wire format. sqlite-vec accepts both
-// JSON-array text and a compact BLOB of little-endian float32s; we use the
-// text form for portability. If you need to switch to BLOB for size, use
-// vecBytes().
-func vecText(v []float32) string {
+// vecJSON serializes a float32 vector into vec1's expected JSON-array literal.
+// Used as the argument to vec1_from_json(?).
+func vecJSON(v []float32) string {
 	var b []byte
 	b = append(b, '[')
 	for i, x := range v {
@@ -1071,45 +1089,58 @@ func vecText(v []float32) string {
 	return string(b)
 }
 
-func vecBytes(v []float32) []byte {
-	b := make([]byte, 4*len(v))
-	for i, x := range v {
-		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(x))
-	}
-	return b
-}
-
-// UpsertEmbedding inserts or replaces the embedding for one message.
-// vec0 virtual tables don't support ON CONFLICT, so we delete + insert.
+// UpsertEmbedding inserts or replaces the embedding for one message. vec1's
+// virtual table has a fixed (rowid, vector) schema and doesn't support
+// ON CONFLICT, so we (a) upsert the metadata row and get its rowid, then
+// (b) delete + insert the vector at that rowid. Both in one transaction.
 func (s *Store) UpsertEmbedding(ctx context.Context, e model.Embedding) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM message_embeddings WHERE channel_id=? AND ts=?`,
-		e.ChannelID, e.TS,
+
+	// Upsert metadata (channel_id, ts is UNIQUE) and read back the rowid.
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO message_embedding_meta (channel_id, ts, model)
+		VALUES (?, ?, ?)
+		ON CONFLICT (channel_id, ts) DO UPDATE SET
+			model=excluded.model,
+			embedded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+		e.ChannelID, e.TS, e.Model,
 	); err != nil {
-		return fmt.Errorf("delete existing embedding: %w", err)
+		return fmt.Errorf("upsert meta: %w", err)
+	}
+	var rowid int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT rowid FROM message_embedding_meta WHERE channel_id=? AND ts=?`,
+		e.ChannelID, e.TS,
+	).Scan(&rowid); err != nil {
+		return fmt.Errorf("read meta rowid: %w", err)
+	}
+	// vec1: delete any existing vector for this rowid, then insert.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM message_embeddings WHERE rowid=?`, rowid,
+	); err != nil {
+		return fmt.Errorf("delete existing vector: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO message_embeddings (channel_id, ts, model, embedded_at, embedding)
-		 VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?)`,
-		e.ChannelID, e.TS, e.Model, vecText(e.Vector),
+		`INSERT INTO message_embeddings (rowid, vector) VALUES (?, vec1_from_json(?))`,
+		rowid, vecJSON(e.Vector),
 	); err != nil {
-		return fmt.Errorf("insert embedding: %w", err)
+		return fmt.Errorf("insert vector: %w", err)
 	}
 	return tx.Commit()
 }
 
 // UnembeddedMessages returns up to limit messages that don't yet have an
 // embedding for the given model. Used by the startup backfill sweeper.
+// Sidecar meta table is the source of truth for "has an embedding".
 func (s *Store) UnembeddedMessages(ctx context.Context, model_ string, limit int) ([]model.PendingEmbed, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT m.channel_id, m.ts, coalesce(m.text,'')
 		FROM messages m
-		LEFT JOIN message_embeddings e
+		LEFT JOIN message_embedding_meta e
 		  ON e.channel_id = m.channel_id AND e.ts = m.ts AND e.model = ?
 		WHERE e.ts IS NULL AND coalesce(m.text,'') != ''
 		LIMIT ?`, model_, limit)
@@ -1128,10 +1159,27 @@ func (s *Store) UnembeddedMessages(ctx context.Context, model_ string, limit int
 	return out, rows.Err()
 }
 
-// deleteEmbedding is called from DeleteMessage. Idempotent no-op if no row.
+// deleteEmbedding is called from DeleteMessage. Deletes both the vector (by
+// rowid looked up via meta) and the meta row itself. Idempotent no-op if
+// no row exists.
 func deleteEmbedding(ctx context.Context, tx querier, channelID, ts string) error {
+	// vec1 has no FK, and virtual tables can't be joined-deleted, so we
+	// look up the rowid and delete from both tables explicitly.
+	var rowid int64
+	row := tx.QueryRowContext(ctx,
+		`SELECT rowid FROM message_embedding_meta WHERE channel_id=? AND ts=?`,
+		channelID, ts)
+	if err := row.Scan(&rowid); err != nil {
+		// sql.ErrNoRows is fine — nothing to delete.
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM message_embeddings WHERE rowid=?`, rowid,
+	); err != nil {
+		return err
+	}
 	_, err := tx.ExecContext(ctx,
-		`DELETE FROM message_embeddings WHERE channel_id=? AND ts=?`, channelID, ts)
+		`DELETE FROM message_embedding_meta WHERE rowid=?`, rowid)
 	return err
 }
 ```
@@ -1142,6 +1190,7 @@ Add a small interface `querier` in `helpers.go` if not present so `deleteEmbeddi
 // (in helpers.go)
 type querier interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 ```
 
@@ -1521,15 +1570,18 @@ import (
 	"github.com/kjkondratuk/slack-mirror/internal/model"
 )
 
-// VectorSearch returns up to k message pointers ordered by ascending cosine
-// distance. Distance is preserved in RankedHit.Score as (1 - distance) so
-// higher = better, matching the FTS5 rank convention used by the engine.
+// VectorSearch returns up to k message pointers ordered by ascending distance.
+// vec1's virtual table returns (rowid, distance); we join through the sidecar
+// meta table to translate rowid → (channel_id, ts).
+// Score = 1 - distance so higher = better (matches the FTS5 rank convention
+// used by the fusion step).
 func (s *Store) VectorSearch(ctx context.Context, query []float32, k int) ([]model.RankedHit, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT channel_id, ts, distance
-		FROM message_embeddings
-		WHERE embedding MATCH ? AND k = ?
-		ORDER BY distance`, vecText(query), k)
+		SELECT meta.channel_id, meta.ts, e.distance
+		FROM message_embeddings e
+		JOIN message_embedding_meta meta ON meta.rowid = e.rowid
+		WHERE e.vector MATCH vec1_from_json(?) AND e.k = ?
+		ORDER BY e.distance`, vecJSON(query), k)
 	if err != nil {
 		return nil, fmt.Errorf("vec search: %w", err)
 	}
@@ -1541,13 +1593,15 @@ func (s *Store) VectorSearch(ctx context.Context, query []float32, k int) ([]mod
 		if err := rows.Scan(&h.ChannelID, &h.TS, &dist); err != nil {
 			return nil, err
 		}
-		h.Score = 1.0 - dist // sqlite-vec returns cosine distance in [0,2]; higher-is-better score for fusion
+		h.Score = 1.0 - dist
 		h.Source = "vec"
 		out = append(out, h)
 	}
 	return out, rows.Err()
 }
 ```
+
+**Verify the MATCH syntax** against `ncruces/go-sqlite3/ext/vec1/vec1_test.go` upstream. If vec1 differs (e.g. requires `k` as a separate function call or `LIMIT` instead of an `AND k = ?` predicate), adjust the query. The rest of the code (join, score conversion) is stable.
 
 - [ ] **Step 3: Run tests**
 
