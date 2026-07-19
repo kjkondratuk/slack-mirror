@@ -17,3 +17,8 @@ coverage.txt
 .DS_Store
 .idea/
 .vscode/
+
+# Superpowers workflow artifacts (spec + plan). Kept out of the repo so
+# README/design in the shipped tree is the source of truth. Regenerate
+# per-feature under docs/superpowers/{specs,plans}/ locally as needed.
+docs/superpowers/
