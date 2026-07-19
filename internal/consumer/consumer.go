@@ -20,6 +20,14 @@ type FileHandler interface {
 	Handle(ctx context.Context, channelID, messageTS string, refs []model.FileRef) error
 }
 
+// BotHandler dispatches bot-facing Slack events (mentions, DMs, block actions).
+// May be nil when BOT_ENABLED is false; the Run loop guards accordingly.
+type BotHandler interface {
+	HandleAppMention(ctx context.Context, ev *slackevents.AppMentionEvent) error
+	HandleDM(ctx context.Context, ev *slackevents.MessageEvent) error
+	HandleBlockActions(ctx context.Context, cb *slack.InteractionCallback) error
+}
+
 type Consumer struct {
 	client     *socketmode.Client
 	store      Writer
@@ -29,10 +37,11 @@ type Consumer struct {
 	state      *health.State
 	downloader FileHandler
 	embedder   EmbedEnqueuer
+	bot        BotHandler
 }
 
-func NewConsumer(sm *socketmode.Client, store Writer, r Resolver, f dispatch.Filter, log *slog.Logger, state *health.State, downloader FileHandler, embedder EmbedEnqueuer) *Consumer {
-	return &Consumer{client: sm, store: store, resolver: r, filter: f, log: log, state: state, downloader: downloader, embedder: embedder}
+func NewConsumer(sm *socketmode.Client, store Writer, r Resolver, f dispatch.Filter, log *slog.Logger, state *health.State, downloader FileHandler, embedder EmbedEnqueuer, bot BotHandler) *Consumer {
+	return &Consumer{client: sm, store: store, resolver: r, filter: f, log: log, state: state, downloader: downloader, embedder: embedder, bot: bot}
 }
 
 // handleMessage maps one message event to an action and applies it.
@@ -137,10 +146,40 @@ func (c *Consumer) Run(ctx context.Context) error {
 						payload = evt.Request.Payload
 					}
 					if eventsAPI.Type == slackevents.CallbackEvent {
-						if msg, ok := eventsAPI.InnerEvent.Data.(*slackevents.MessageEvent); ok {
-							if err := c.handleMessage(ctx, msg, payload); err != nil {
+						switch inner := eventsAPI.InnerEvent.Data.(type) {
+						case *slackevents.AppMentionEvent:
+							// Bot handles mentions; skip mirror pipeline for these.
+							if c.bot != nil {
+								if err := c.bot.HandleAppMention(ctx, inner); err != nil {
+									c.log.Warn("bot app_mention", "err", err)
+								}
+							}
+						case *slackevents.MessageEvent:
+							// DMs to the bot go to the bot handler instead of the mirror.
+							if inner.ChannelType == "im" {
+								if c.bot != nil {
+									if err := c.bot.HandleDM(ctx, inner); err != nil {
+										c.log.Warn("bot dm", "err", err)
+									}
+								}
+								continue
+							}
+							if err := c.handleMessage(ctx, inner, payload); err != nil {
 								c.log.Error("handle message", "err", err)
 							}
+						}
+					}
+				case socketmode.EventTypeInteractive:
+					cb, ok := evt.Data.(slack.InteractionCallback)
+					if !ok {
+						continue
+					}
+					if evt.Request != nil {
+						c.client.Ack(*evt.Request)
+					}
+					if c.bot != nil {
+						if err := c.bot.HandleBlockActions(ctx, &cb); err != nil {
+							c.log.Warn("bot block_actions", "err", err)
 						}
 					}
 				}
