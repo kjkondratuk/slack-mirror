@@ -21,6 +21,11 @@ type Filter struct {
 	Deny    map[string]bool // channel denylist; always wins
 	Persist map[string]bool // subtype allowlist; if non-empty, only these persist
 	Skip    map[string]bool // subtype denylist
+	// SelfUserID / SelfBotID drop messages authored by the bot itself so
+	// bot replies (e.g. shared-to-channel answers) don't feed back into the
+	// mirror. Zero-value strings disable the filter.
+	SelfUserID string
+	SelfBotID  string
 }
 
 func (f Filter) ChannelAllowed(id string) bool {
@@ -142,6 +147,14 @@ func msgFromEvent(ev *slackevents.MessageEvent) *slack.Msg {
 func Dispatch(channelID string, ev *slackevents.MessageEvent, f Filter) (model.Action, error) {
 	if !f.ChannelAllowed(channelID) {
 		return model.Action{Kind: model.ActionSkip, ChannelID: channelID}, nil
+	}
+
+	// Anti-mirror: drop our own outbound messages so they don't feed back.
+	if f.SelfUserID != "" && ev.User == f.SelfUserID {
+		return model.Action{Kind: model.ActionSkip, ChannelID: channelID, TS: ev.TimeStamp}, nil
+	}
+	if f.SelfBotID != "" && ev.BotID == f.SelfBotID {
+		return model.Action{Kind: model.ActionSkip, ChannelID: channelID, TS: ev.TimeStamp}, nil
 	}
 
 	switch ev.SubType {

@@ -185,6 +185,32 @@ func TestDispatchMessageChanged(t *testing.T) {
 	}
 }
 
+func TestDispatchDropsSelfAuthoredMessages(t *testing.T) {
+	f := Filter{SelfUserID: "UBOT", SelfBotID: "B1"}
+	ev := &slackevents.MessageEvent{
+		Channel: "C1", TimeStamp: "1.0", User: "UBOT", Text: "hi",
+	}
+	act, err := Dispatch("C1", ev, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act.Kind != model.ActionSkip {
+		t.Errorf("expected Skip, got %v", act.Kind)
+	}
+
+	// also skip when only BotID matches
+	ev2 := &slackevents.MessageEvent{
+		Channel: "C1", TimeStamp: "2.0", BotID: "B1", Text: "hi",
+	}
+	act2, err := Dispatch("C1", ev2, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act2.Kind != model.ActionSkip {
+		t.Errorf("expected Skip for BotID match, got %v", act2.Kind)
+	}
+}
+
 func TestDispatchMessageDeleted(t *testing.T) {
 	ev := &slackevents.MessageEvent{
 		Channel:          "C1",
