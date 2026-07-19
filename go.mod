@@ -11,6 +11,7 @@ require (
 	github.com/ncruces/go-sqlite3 v0.35.2
 	github.com/pressly/goose/v3 v3.27.1
 	github.com/slack-go/slack v0.26.0
+	google.golang.org/genai v1.52.1
 )
 
 require (
@@ -33,6 +34,7 @@ require (
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
+	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/s2a-go v0.1.9 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.16 // indirect
