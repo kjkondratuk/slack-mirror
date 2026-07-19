@@ -1570,18 +1570,25 @@ import (
 	"github.com/kjkondratuk/slack-mirror/internal/model"
 )
 
-// VectorSearch returns up to k message pointers ordered by ascending distance.
-// vec1's virtual table returns (rowid, distance); we join through the sidecar
-// meta table to translate rowid → (channel_id, ts).
+// VectorSearch returns up to k message pointers ordered by ascending L2
+// distance. vec1's virtual table does NOT accept `MATCH … AND k = ?` (that's
+// sqlite-vec syntax); it uses an explicit distance function in ORDER BY with
+// a LIMIT. vec1's HIDDEN `distance` column returns diagnostic JSON, so we
+// alias vec1_l2_distance() directly.
+//
 // Score = 1 - distance so higher = better (matches the FTS5 rank convention
-// used by the fusion step).
+// used by the fusion step). L2 distance is unbounded but for text-embedding
+// vectors (near-unit-norm) distances typically stay under 2, keeping the
+// score sign-consistent with FTS5 rank.
 func (s *Store) VectorSearch(ctx context.Context, query []float32, k int) ([]model.RankedHit, error) {
+	q := vecJSON(query)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT meta.channel_id, meta.ts, e.distance
+		SELECT meta.channel_id, meta.ts,
+		       vec1_l2_distance(vec1_from_json(?), e.vector) AS d
 		FROM message_embeddings e
 		JOIN message_embedding_meta meta ON meta.rowid = e.rowid
-		WHERE e.vector MATCH vec1_from_json(?) AND e.k = ?
-		ORDER BY e.distance`, vecJSON(query), k)
+		ORDER BY d
+		LIMIT ?`, q, k)
 	if err != nil {
 		return nil, fmt.Errorf("vec search: %w", err)
 	}
@@ -1601,7 +1608,7 @@ func (s *Store) VectorSearch(ctx context.Context, query []float32, k int) ([]mod
 }
 ```
 
-**Verify the MATCH syntax** against `ncruces/go-sqlite3/ext/vec1/vec1_test.go` upstream. If vec1 differs (e.g. requires `k` as a separate function call or `LIMIT` instead of an `AND k = ?` predicate), adjust the query. The rest of the code (join, score conversion) is stable.
+Note: vec1's planner recognizes `ORDER BY vec1_l2_distance(?, vector) LIMIT N` and pushes it into the indexed nearest-neighbor scan. Do NOT add `WHERE vector MATCH ...` — that's sqlite-vec syntax and errors on vec1.
 
 - [ ] **Step 3: Run tests**
 
@@ -1612,7 +1619,7 @@ Expected: PASS.
 
 ```bash
 git add internal/sqlitestore/vec_search.go internal/sqlitestore/vec_search_test.go
-git commit -m "feat(store): VectorSearch via sqlite-vec MATCH"
+git commit -m "feat(store): VectorSearch via vec1 L2-distance + LIMIT"
 ```
 
 ---
