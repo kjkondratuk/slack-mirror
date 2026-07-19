@@ -28,6 +28,9 @@ func (b *fakeBlobs) Put(_ context.Context, key string, r io.Reader, _ string) (s
 	b.puts[uri] = string(data)
 	return uri, nil
 }
+func (b *fakeBlobs) Get(_ context.Context, uri string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader(b.puts[uri])), nil
+}
 func (b *fakeBlobs) Delete(_ context.Context, uri string) error {
 	b.deletes = append(b.deletes, uri)
 	return nil

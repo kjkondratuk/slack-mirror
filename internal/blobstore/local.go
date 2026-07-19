@@ -33,6 +33,15 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader, _ string) (strin
 	return "file://" + abs, nil
 }
 
+func (l *Local) Get(_ context.Context, uri string) (io.ReadCloser, error) {
+	path := strings.TrimPrefix(uri, "file://")
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", uri, err)
+	}
+	return f, nil
+}
+
 func (l *Local) Delete(_ context.Context, uri string) error {
 	path := strings.TrimPrefix(uri, "file://")
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

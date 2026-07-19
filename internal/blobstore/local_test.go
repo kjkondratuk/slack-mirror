@@ -2,6 +2,7 @@ package blobstore
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,18 @@ func TestLocalPutGetDelete(t *testing.T) {
 	}
 	if string(got) != "hello bytes" {
 		t.Fatalf("content = %q", got)
+	}
+	rc, err := bs.Get(ctx, uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Close()
+	if string(body) != "hello bytes" {
+		t.Fatalf("get content = %q", body)
 	}
 	if err := bs.Delete(ctx, uri); err != nil {
 		t.Fatal(err)

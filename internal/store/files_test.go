@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,9 @@ type fakeBlobs struct{ deleted []string }
 
 func (b *fakeBlobs) Put(_ context.Context, _ string, _ io.Reader, _ string) (string, error) {
 	return "", nil
+}
+func (b *fakeBlobs) Get(_ context.Context, _ string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
 }
 func (b *fakeBlobs) Delete(_ context.Context, uri string) error {
 	b.deleted = append(b.deleted, uri)
