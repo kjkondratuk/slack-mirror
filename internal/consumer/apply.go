@@ -21,6 +21,13 @@ type Resolver interface {
 	EnsureUser(ctx context.Context, id string) error
 }
 
+// EmbedEnqueuer is optionally satisfied by embedder.Embedder. When wired in
+// via NewConsumer, the live upsert path pushes message text into the embedder
+// so vectors are produced without blocking mirroring.
+type EmbedEnqueuer interface {
+	Enqueue(ctx context.Context, channelID, ts, text string)
+}
+
 // Apply executes one Action. For upserts it ensures the channel (FK) and user
 // rows first. Idempotent: safe to call repeatedly with the same Action.
 func Apply(ctx context.Context, w Writer, r Resolver, act model.Action) error {

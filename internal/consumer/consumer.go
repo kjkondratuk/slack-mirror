@@ -28,10 +28,11 @@ type Consumer struct {
 	log        *slog.Logger
 	state      *health.State
 	downloader FileHandler
+	embedder   EmbedEnqueuer
 }
 
-func NewConsumer(sm *socketmode.Client, store Writer, r Resolver, f dispatch.Filter, log *slog.Logger, state *health.State, downloader FileHandler) *Consumer {
-	return &Consumer{client: sm, store: store, resolver: r, filter: f, log: log, state: state, downloader: downloader}
+func NewConsumer(sm *socketmode.Client, store Writer, r Resolver, f dispatch.Filter, log *slog.Logger, state *health.State, downloader FileHandler, embedder EmbedEnqueuer) *Consumer {
+	return &Consumer{client: sm, store: store, resolver: r, filter: f, log: log, state: state, downloader: downloader, embedder: embedder}
 }
 
 // handleMessage maps one message event to an action and applies it.
@@ -52,6 +53,11 @@ func (c *Consumer) handleMessage(ctx context.Context, ev *slackevents.MessageEve
 	}
 	if c.state != nil {
 		c.state.MarkEvent(time.Now())
+	}
+	// Push to embedder on live upserts with non-empty text; non-blocking.
+	// Anything dropped (queue full) is caught by the next Backfill sweep.
+	if c.embedder != nil && act.Kind == model.ActionUpsert && act.Message != nil && act.Message.Text != "" {
+		c.embedder.Enqueue(ctx, act.ChannelID, act.TS, act.Message.Text)
 	}
 	// File attachments: only for upserted messages (FK requires the message row to exist).
 	// Handle is called even with zero refs so reconcile can GC files dropped by an edit.

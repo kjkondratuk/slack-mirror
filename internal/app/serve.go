@@ -62,7 +62,7 @@ func Serve(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		Skip:    cfg.SkipSubtypes,
 	}
 	healthState := &health.State{}
-	c := consumer.NewConsumer(sm, st, res, filter, log, healthState, downloader)
+	c := consumer.NewConsumer(sm, st, res, filter, log, healthState, downloader, nil)
 
 	// Health/metrics listener — meaningful in the Cloud Run service fallback,
 	// harmless in the worker-pool deployment.
