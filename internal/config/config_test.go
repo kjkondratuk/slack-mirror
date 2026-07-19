@@ -133,3 +133,63 @@ func TestStoreBackend(t *testing.T) {
 		t.Fatalf("SQLitePath override = %q", c.SQLitePath)
 	}
 }
+
+func TestLoadBotConfigDefaults(t *testing.T) {
+	t.Setenv("SLACK_APP_TOKEN", "xapp-x")
+	t.Setenv("SLACK_BOT_TOKEN", "xoxb-x")
+	t.Setenv("STORE_BACKEND", "sqlite")
+	// deliberately leave all BOT_* / VERTEX_* unset
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BotEnabled {
+		t.Errorf("BotEnabled default should be false")
+	}
+	if c.VertexLocation != "us-central1" {
+		t.Errorf("VertexLocation default: got %q", c.VertexLocation)
+	}
+	if c.EmbeddingModel != "text-embedding-004" {
+		t.Errorf("EmbeddingModel default: got %q", c.EmbeddingModel)
+	}
+	if c.RewriteModel != "gemini-2.0-flash" {
+		t.Errorf("RewriteModel default: got %q", c.RewriteModel)
+	}
+	if c.BotMaxHitsDM != 10 {
+		t.Errorf("BotMaxHitsDM default: got %d", c.BotMaxHitsDM)
+	}
+	if c.BotMaxHitsEphemeral != 3 {
+		t.Errorf("BotMaxHitsEphemeral default: got %d", c.BotMaxHitsEphemeral)
+	}
+	if c.BotEmbedBatchSize != 250 {
+		t.Errorf("BotEmbedBatchSize default: got %d", c.BotEmbedBatchSize)
+	}
+}
+
+func TestLoadBotConfigOverrides(t *testing.T) {
+	t.Setenv("SLACK_APP_TOKEN", "xapp-x")
+	t.Setenv("SLACK_BOT_TOKEN", "xoxb-x")
+	t.Setenv("STORE_BACKEND", "sqlite")
+	t.Setenv("BOT_ENABLED", "true")
+	t.Setenv("VERTEX_PROJECT", "my-proj")
+	t.Setenv("VERTEX_LOCATION", "us-east4")
+	t.Setenv("EMBEDDING_MODEL", "text-embedding-005")
+	t.Setenv("REWRITE_MODEL", "gemini-1.5-flash")
+	t.Setenv("BOT_MAX_HITS_DM", "5")
+	t.Setenv("BOT_MAX_HITS_EPHEMERAL", "1")
+	t.Setenv("BOT_EMBED_BATCH_SIZE", "50")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.BotEnabled ||
+		c.VertexProject != "my-proj" ||
+		c.VertexLocation != "us-east4" ||
+		c.EmbeddingModel != "text-embedding-005" ||
+		c.RewriteModel != "gemini-1.5-flash" ||
+		c.BotMaxHitsDM != 5 ||
+		c.BotMaxHitsEphemeral != 1 ||
+		c.BotEmbedBatchSize != 50 {
+		t.Fatalf("overrides not honored: %+v", c)
+	}
+}

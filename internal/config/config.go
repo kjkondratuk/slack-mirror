@@ -39,6 +39,15 @@ type Config struct {
 
 	StoreBackend string // postgres|sqlite
 	SQLitePath   string
+
+	BotEnabled          bool
+	VertexProject       string
+	VertexLocation      string
+	EmbeddingModel      string
+	RewriteModel        string
+	BotMaxHitsDM        int
+	BotMaxHitsEphemeral int
+	BotEmbedBatchSize   int
 }
 
 var defaultSkipSubtypes = []string{
@@ -93,6 +102,15 @@ func Load() (*Config, error) {
 
 	c.StoreBackend = orDefault(os.Getenv("STORE_BACKEND"), "postgres")
 	c.SQLitePath = orDefault(os.Getenv("SQLITE_PATH"), "/data/mirror.db")
+
+	c.BotEnabled = parseBool(os.Getenv("BOT_ENABLED"))
+	c.VertexProject = os.Getenv("VERTEX_PROJECT")
+	c.VertexLocation = orDefault(os.Getenv("VERTEX_LOCATION"), "us-central1")
+	c.EmbeddingModel = orDefault(os.Getenv("EMBEDDING_MODEL"), "text-embedding-004")
+	c.RewriteModel = orDefault(os.Getenv("REWRITE_MODEL"), "gemini-2.0-flash")
+	c.BotMaxHitsDM = parseIntOrDefault(os.Getenv("BOT_MAX_HITS_DM"), 10)
+	c.BotMaxHitsEphemeral = parseIntOrDefault(os.Getenv("BOT_MAX_HITS_EPHEMERAL"), 3)
+	c.BotEmbedBatchSize = parseIntOrDefault(os.Getenv("BOT_EMBED_BATCH_SIZE"), 250)
 
 	return c, nil
 }
@@ -175,4 +193,15 @@ func orDefault(s, def string) string {
 		return def
 	}
 	return s
+}
+
+func parseIntOrDefault(s string, def int) int {
+	if s == "" {
+		return def
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return n
 }
