@@ -11,7 +11,9 @@ import (
 
 	"github.com/kjkondratuk/slack-mirror/internal/blobstore"
 	"github.com/kjkondratuk/slack-mirror/internal/model"
-	_ "modernc.org/sqlite"
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
 type Store struct {
@@ -28,7 +30,10 @@ func Open(path string, blobs blobstore.Blobstore) (*Store, error) {
 		}
 	}
 	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	// Register fts5 (and any future extensions) per connection.
+	db, err := driver.Open(dsn, func(conn *sqlite3.Conn) error {
+		return fts5.Register(conn)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
