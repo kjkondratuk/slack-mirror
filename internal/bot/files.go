@@ -31,6 +31,12 @@ type SlackUploader interface {
 // them to the given Slack channel. Files with DownloadState != "stored" or an
 // empty StorageURI (e.g. external/skipped files) are silently skipped.
 func ReuploadFiles(ctx context.Context, up SlackUploader, blobs BlobReader, channelID string, files []model.FileRow) error {
+	if blobs == nil {
+		// FILE_STORAGE is off; nothing to fetch. Skip rather than NPE. Historical
+		// "stored" rows from an earlier FILE_STORAGE=gcs run would otherwise
+		// dereference a nil BlobReader.
+		return nil
+	}
 	for _, f := range files {
 		if f.DownloadState != "stored" || f.StorageURI == "" {
 			continue
