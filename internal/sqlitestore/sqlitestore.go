@@ -137,6 +137,9 @@ func (s *Store) DeleteMessage(ctx context.Context, channelID, ts string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE channel_id=? AND ts=?`, channelID, ts); err != nil {
 		return fmt.Errorf("delete message %s/%s: %w", channelID, ts, err)
 	}
+	if err := deleteEmbedding(ctx, tx, channelID, ts); err != nil {
+		return fmt.Errorf("delete embedding for %s/%s: %w", channelID, ts, err)
+	}
 
 	orphanURIs, err := gcOrphans(ctx, tx, candidates)
 	if err != nil {

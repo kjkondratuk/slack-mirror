@@ -1,9 +1,18 @@
 package sqlitestore
 
 import (
+	"context"
+	"database/sql"
 	"strings"
 	"time"
 )
+
+// querier lets helpers work with either *sql.DB or *sql.Tx. Kept minimal
+// (only the two methods we currently need).
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
 
 // rfc renders a time as RFC3339Nano UTC for TEXT storage; zero time → "".
 func rfc(t time.Time) string {
