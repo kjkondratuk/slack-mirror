@@ -14,6 +14,7 @@ import (
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"github.com/ncruces/go-sqlite3/ext/vec1"
 )
 
 type Store struct {
@@ -30,9 +31,12 @@ func Open(path string, blobs blobstore.Blobstore) (*Store, error) {
 		}
 	}
 	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	// Register fts5 (and any future extensions) per connection.
+	// Register fts5 and vec1 (indexed vector KNN) per connection.
 	db, err := driver.Open(dsn, func(conn *sqlite3.Conn) error {
-		return fts5.Register(conn)
+		if err := fts5.Register(conn); err != nil {
+			return err
+		}
+		return vec1.Register(conn)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
