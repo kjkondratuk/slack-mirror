@@ -11,7 +11,10 @@ import (
 
 	"github.com/kjkondratuk/slack-mirror/internal/blobstore"
 	"github.com/kjkondratuk/slack-mirror/internal/model"
-	_ "modernc.org/sqlite"
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"github.com/ncruces/go-sqlite3/ext/vec1"
 )
 
 type Store struct {
@@ -28,7 +31,13 @@ func Open(path string, blobs blobstore.Blobstore) (*Store, error) {
 		}
 	}
 	dsn := "file:" + path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	// Register fts5 and vec1 (indexed vector KNN) per connection.
+	db, err := driver.Open(dsn, func(conn *sqlite3.Conn) error {
+		if err := fts5.Register(conn); err != nil {
+			return err
+		}
+		return vec1.Register(conn)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -127,6 +136,9 @@ func (s *Store) DeleteMessage(ctx context.Context, channelID, ts string) error {
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE channel_id=? AND ts=?`, channelID, ts); err != nil {
 		return fmt.Errorf("delete message %s/%s: %w", channelID, ts, err)
+	}
+	if err := deleteEmbedding(ctx, tx, channelID, ts); err != nil {
+		return fmt.Errorf("delete embedding for %s/%s: %w", channelID, ts, err)
 	}
 
 	orphanURIs, err := gcOrphans(ctx, tx, candidates)

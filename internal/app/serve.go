@@ -11,12 +11,17 @@ import (
 
 	"github.com/kjkondratuk/slack-mirror/internal/backend"
 	"github.com/kjkondratuk/slack-mirror/internal/blobstore"
+	"github.com/kjkondratuk/slack-mirror/internal/bot"
 	"github.com/kjkondratuk/slack-mirror/internal/config"
 	"github.com/kjkondratuk/slack-mirror/internal/consumer"
 	"github.com/kjkondratuk/slack-mirror/internal/dispatch"
+	"github.com/kjkondratuk/slack-mirror/internal/embedder"
 	"github.com/kjkondratuk/slack-mirror/internal/files"
 	"github.com/kjkondratuk/slack-mirror/internal/health"
+	"github.com/kjkondratuk/slack-mirror/internal/query"
 	"github.com/kjkondratuk/slack-mirror/internal/resolver"
+	"github.com/kjkondratuk/slack-mirror/internal/sqlitestore"
+	"github.com/kjkondratuk/slack-mirror/internal/vertex"
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/socketmode"
 )
@@ -61,8 +66,44 @@ func Serve(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		Persist: cfg.PersistSubtypes,
 		Skip:    cfg.SkipSubtypes,
 	}
+
+	var (
+		embedderInst *embedder.Embedder
+		botHandler   consumer.BotHandler
+	)
+	if cfg.BotEnabled {
+		vc, err := vertex.New(ctx, cfg.VertexProject, cfg.VertexLocation, cfg.EmbeddingModel, cfg.RewriteModel)
+		if err != nil {
+			return fmt.Errorf("vertex client: %w", err)
+		}
+		defer vc.Close()
+		// Only the sqlite backend implements the embedding/vector methods the
+		// bot needs. Assert here so misconfiguration fails loudly at startup.
+		sqStore, ok := st.(*sqlitestore.Store)
+		if !ok {
+			return fmt.Errorf("bot: BOT_ENABLED requires STORE_BACKEND=sqlite")
+		}
+		embedderInst = embedder.New(vc, sqStore, cfg.EmbeddingModel, cfg.BotEmbedBatchSize).WithLogger(log)
+		go embedderInst.Run(ctx)
+		go func() {
+			if err := embedderInst.Backfill(ctx); err != nil {
+				log.Warn("embed backfill", "err", err)
+			}
+		}()
+		id, err := bot.ResolveIdentity(ctx, bot.SlackAuthAdapter{Client: api})
+		if err != nil {
+			return fmt.Errorf("bot identity: %w", err)
+		}
+		// Feed self IDs into the dispatch filter so we don't mirror our own posts.
+		filter.SelfUserID = id.UserID
+		filter.SelfBotID = id.BotID
+		engine := query.NewEngine(vc, sqStore)
+		botHandler = bot.NewHandler(engine, sqStore, blobs, bot.SlackClientAdapter{Client: api},
+			api, sm, id, cfg.BotMaxHitsDM, cfg.BotMaxHitsEphemeral)
+	}
+
 	healthState := &health.State{}
-	c := consumer.NewConsumer(sm, st, res, filter, log, healthState, downloader)
+	c := consumer.NewConsumer(sm, st, res, filter, log, healthState, downloader, embedderInst, botHandler)
 
 	// Health/metrics listener — meaningful in the Cloud Run service fallback,
 	// harmless in the worker-pool deployment.

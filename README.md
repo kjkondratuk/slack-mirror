@@ -1,7 +1,8 @@
 # slack-mirror
 
-Mirror the **current state** of selected Slack channels into Postgres so the content stays
-searchable by a person or an LLM agent after Slack's free-tier 90-day window hides it.
+Mirror the **current state** of selected Slack channels into Postgres or SQLite so the
+content stays searchable by a person, an LLM agent, or a built-in query bot after Slack's
+free-tier 90-day window hides it.
 
 This is a **mirror, not an archive**: it stores only the latest representation of each
 message. Edit a message in Slack and the stored row updates; delete it and the stored row
@@ -14,7 +15,9 @@ One Go binary, two subcommands:
 
 - `slack-mirror serve` — a long-running consumer that subscribes to Slack message events
   over **Socket Mode** (an outbound WebSocket; no inbound endpoint) and writes each new
-  message, edit, and delete to Postgres in near-real-time.
+  message, edit, and delete to Postgres in near-real-time. Optionally, when `BOT_ENABLED=true`
+  (SQLite backend only), the same process also answers plain-English queries from team
+  members via `@mention` or DM — see [Query bot](#query-bot-optional).
 - `slack-mirror backfill` — a one-shot pass that pages the currently-visible history of the
   allowlisted channels into the same tables, then exits.
 
@@ -23,9 +26,12 @@ at-least-once delivery and any brief overlap during a redeploy converge to the s
 
 ```
             Socket Mode (WSS, outbound)
-   Slack  ───────────────────────────────►  serve  ──►  Postgres
-                                              │            ▲
-   Slack Web API (conversations.history) ─────┘  backfill ─┘
+   Slack  ───────────────────────────────►  serve  ──►  Postgres / SQLite
+                                              │  ▲          ▲
+   Slack Web API (conversations.history) ─────┘  │  backfill ┘
+                                                 │
+                   (optional, sqlite only)       │
+   Vertex AI (embed + rewrite)  ◄────  bot ◄─────┘
 ```
 
 ## Quick start (local)
@@ -79,6 +85,14 @@ All configuration is via environment variables.
 | `FILE_DIR` | no | Local directory for file bytes when `FILE_STORAGE=local` |
 | `FILE_MAX_BYTES` | no | Skip files larger than this many bytes (0/unset = no limit) |
 | `FILE_MIME_ALLOWLIST` | no | Comma-separated mimetypes to store; empty = all |
+| `BOT_ENABLED` | no | `true` to enable the natural-language query bot on `serve`. Requires `STORE_BACKEND=sqlite`; default `false`. See [Query bot](#query-bot-optional). |
+| `VERTEX_PROJECT` | bot | GCP project for Vertex AI (embeddings + Gemini). Required when `BOT_ENABLED=true`. |
+| `VERTEX_LOCATION` | no | Vertex region (default `us-central1`) |
+| `EMBEDDING_MODEL` | no | Vertex embedding model (default `text-embedding-004`, 768-dim) |
+| `REWRITE_MODEL` | no | Vertex generative model for query rewrite (default `gemini-2.0-flash`) |
+| `BOT_MAX_HITS_DM` | no | Max results in a DM response (default `10`) |
+| `BOT_MAX_HITS_EPHEMERAL` | no | Max results in an @mention ephemeral response (default `3`) |
+| `BOT_EMBED_BATCH_SIZE` | no | Vertex batch size for the embedder (default `250`) |
 
 \* Provide a database target as EITHER `DATABASE_URL` OR (`CLOUDSQL_INSTANCE` + `DB_NAME` +
 `DB_USER`). The Cloud SQL connector path uses the [Cloud SQL Go connector](https://cloud.google.com/sql/docs/postgres/connect-connectors)
@@ -89,17 +103,23 @@ with pgx and (optionally) IAM auth.
 Create an **internal / custom app inside your workspace** — do not distribute it. Internal
 apps keep full Tier-3 Web API rate limits, which a large backfill needs.
 
-App manifest (trim the `groups`/private-channel scopes if you only need public channels):
+App manifest (trim the `groups`/private-channel scopes if you only need public channels;
+skip the last four scopes/events + `interactivity` block if you're not running the query
+bot):
 
 ```yaml
 display_information:
   name: Channel Mirror
 settings:
   socket_mode_enabled: true
+  interactivity:
+    is_enabled: true          # required for the query bot's Share-to-Channel button
   event_subscriptions:
     bot_events:
       - message.channels      # public channels the bot is in
       - message.groups        # private channels the bot is invited to
+      - app_mention           # bot-only: users invoking `@bot <query>`
+      - message.im            # bot-only: users DM'ing the bot
 oauth_config:
   scopes:
     bot:
@@ -109,6 +129,9 @@ oauth_config:
       - groups:read
       - users:read
       - files:read            # only needed when file mirroring (FILE_STORAGE) is enabled
+      - chat:write            # bot-only: post responses
+      - im:history            # bot-only: read DMs to the bot
+      - im:write              # bot-only: open DMs with users who haven't DM'd first
 ```
 
 You need two tokens: a **bot token** (`xoxb-…`) and an **app-level token** (`xapp-…`) with
@@ -201,9 +224,49 @@ CREATE TABLE message_files (
 );
 ```
 
-## Querying
+## Query bot (optional)
 
-The store is plain Postgres:
+Set `BOT_ENABLED=true` (SQLite backend only) to layer a natural-language query bot on top
+of the mirror. Team members ask questions in Slack — via `@mention` in any channel the bot
+is in, or via DM — and the bot replies with the **verbatim** text of matching messages,
+re-attaching any files. There is no LLM summarization of message content: the whole point of
+the mirror is that Slack's free-tier retention hides the originals, so the bot preserves
+them exactly.
+
+**How queries work:**
+
+1. Gemini rewrites the natural-language query into a structured search plan (extracts
+   author, channel, and date filters if the user mentioned them).
+2. FTS5 lexical search + Vertex embedding-based vector search (via SQLite's `vec1` module)
+   run in parallel; results are combined with Reciprocal Rank Fusion.
+3. Filters are applied; top N hits are hydrated and rendered.
+4. DM → direct reply with files re-uploaded. `@mention` → **ephemeral** reply (only the
+   requester sees it) with a **Share to Channel** button; clicking it posts the full
+   answer (with files) to the channel.
+
+The bot's own posts are dropped in the mirror's dispatch filter, so shared responses don't
+feed back into the DB.
+
+**Prerequisites:**
+
+- `STORE_BACKEND=sqlite` (Postgres backend is not supported for the bot).
+- A GCP project with the Vertex AI API enabled. The runtime service account needs
+  `roles/aiplatform.user`. Auth uses Application Default Credentials — no API key.
+- The Slack app scopes and event subscriptions listed in [Slack app setup](#slack-app-setup)
+  under the bot-only lines; re-install the app to your workspace after adding them.
+- Vector embeddings are produced by an in-process embedder that runs Vertex batch requests.
+  On first startup with an existing mirror, a **backfill sweep** embeds every un-embedded
+  message; watch for `embed backfill complete` in the logs. Cost is trivial
+  (~$0.02 to embed 100k typical Slack messages one-time; per-query cost is negligible).
+
+**Scope caveat (v1):** the bot searches all channels it monitors — there is no
+per-requester channel-membership filter. If your workspace has private mirrored channels
+whose contents shouldn't be surfaced to any workspace member with bot access, defer
+enabling the bot or restrict `CHANNEL_ALLOWLIST` first.
+
+## Querying (SQL)
+
+The Postgres store is plain SQL if you want to bypass the bot:
 
 ```sql
 -- Full-text search, newest first
@@ -220,6 +283,10 @@ WHERE channel_id = $1 AND thread_ts = $2
 ORDER BY ts;
 ```
 
+The SQLite store exposes the same tables plus `messages_fts` (FTS5) and, when the bot is
+enabled, `message_embeddings` (vec1 virtual table) + `message_embedding_meta` (rowid ↔
+`channel_id`/`ts`/`model` sidecar).
+
 ## Storage backends
 
 `slack-mirror` supports two storage backends, selected with `STORE_BACKEND`. Capture
@@ -232,8 +299,11 @@ Full-text search uses a `tsvector`/GIN index. Backfill can run as a separate con
 
 ### `sqlite`
 An embedded SQLite database at `SQLITE_PATH` (default `/data/mirror.db`) — no Cloud SQL, no
-separate database server. Full-text search uses SQLite **FTS5** (BM25), kept current by
-triggers. This is the cheap, isolated option for storing a large corpus.
+separate database server. The Go driver is `ncruces/go-sqlite3` (pure-Go, wasm-based, no
+cgo), which also bundles the extensions we use: **FTS5** for full-text search (BM25, kept
+current by triggers) and **vec1** for indexed vector KNN (used by the optional [Query
+bot](#query-bot-optional)). This is the cheap, isolated option for storing a large corpus
+and the only backend that supports the query bot.
 
 Search uses SQLite FTS5 query syntax (so characters like `"`, `*`, `:`, and words like `NEAR`/`OR` are operators) — sanitize or quote untrusted user input before searching.
 

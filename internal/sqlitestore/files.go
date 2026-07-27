@@ -23,6 +23,28 @@ func (s *Store) UpsertFile(ctx context.Context, r model.FileRow) error {
 	return nil
 }
 
+// FileByID fetches a single file row by ID. Returns (nil, nil) when not found —
+// callers treat that as a soft miss, not an error, mirroring GetPendingShare.
+func (s *Store) FileByID(ctx context.Context, id string) (*model.FileRow, error) {
+	var f model.FileRow
+	var isExt int
+	var raw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, coalesce(name,''), coalesce(title,''), coalesce(mimetype,''),
+		       coalesce(filetype,''), coalesce(size,0), coalesce(user_id,''),
+		       coalesce(mode,''), coalesce(is_external,0),
+		       coalesce(storage_uri,''), coalesce(sha256,''), download_state, coalesce(raw,'{}')
+		FROM files WHERE id=?`, id,
+	).Scan(&f.ID, &f.Name, &f.Title, &f.Mimetype, &f.Filetype, &f.Size, &f.UserID, &f.Mode, &isExt,
+		&f.StorageURI, &f.SHA256, &f.DownloadState, &raw)
+	if err != nil {
+		return nil, nil
+	}
+	f.IsExternal = isExt != 0
+	f.Raw = []byte(raw)
+	return &f, nil
+}
+
 func (s *Store) LinkFile(ctx context.Context, channelID, messageTS, fileID string) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO message_files (channel_id, message_ts, file_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,

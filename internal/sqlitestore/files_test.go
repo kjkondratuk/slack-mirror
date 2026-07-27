@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 type fakeBlobs struct{ deleted []string }
 
 func (b *fakeBlobs) Put(context.Context, string, io.Reader, string) (string, error) { return "", nil }
+func (b *fakeBlobs) Get(context.Context, string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
 func (b *fakeBlobs) Delete(_ context.Context, uri string) error {
 	b.deleted = append(b.deleted, uri)
 	return nil
@@ -71,6 +75,38 @@ func TestSqliteFileGCOnDelete(t *testing.T) {
 	mustCount(t, s, `SELECT count(*) FROM files`, 0)
 	if len(b.deleted) != 1 || b.deleted[0] != "mem://files/F1" {
 		t.Fatalf("blob not deleted: %v", b.deleted)
+	}
+}
+
+func TestFileByID(t *testing.T) {
+	ctx := context.Background()
+	s := storeWithBlobs(t, &fakeBlobs{})
+	if err := s.UpsertFile(ctx, model.FileRow{
+		FileRef:       model.FileRef{ID: "F42", Name: "note.txt", Size: 7, Raw: json.RawMessage(`{}`)},
+		StorageURI:    "mem://files/F42",
+		DownloadState: "stored",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetFileStored(ctx, "F42", "mem://files/F42", "abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.FileByID(ctx, "F42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("FileByID returned nil for existing row")
+	}
+	if got.ID != "F42" || got.Name != "note.txt" || got.StorageURI != "mem://files/F42" || got.SHA256 != "abcdef" || got.DownloadState != "stored" {
+		t.Fatalf("unexpected row: %+v", got)
+	}
+	miss, err := s.FileByID(ctx, "does-not-exist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if miss != nil {
+		t.Fatalf("expected nil for missing id, got %+v", miss)
 	}
 }
 

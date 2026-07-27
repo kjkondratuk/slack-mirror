@@ -12,6 +12,7 @@ import (
 
 type Blobstore interface {
 	Put(ctx context.Context, key string, r io.Reader, contentType string) (uri string, err error)
+	Get(ctx context.Context, uri string) (io.ReadCloser, error)
 	Delete(ctx context.Context, uri string) error
 }
 
