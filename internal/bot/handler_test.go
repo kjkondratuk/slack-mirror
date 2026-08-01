@@ -22,10 +22,17 @@ func (f *fakeEngine) Answer(_ context.Context, _ string, _ int) ([]model.Hit, er
 type fakeStore struct {
 	shares map[string]*model.PendingShare
 	files  map[string]*model.FileRow
+	// hits keyed by "channelID/ts" — Hydrate returns the matching rows in the
+	// input key order (mirrors the real Store.Hydrate contract).
+	hits map[string]model.Hit
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{shares: map[string]*model.PendingShare{}, files: map[string]*model.FileRow{}}
+	return &fakeStore{
+		shares: map[string]*model.PendingShare{},
+		files:  map[string]*model.FileRow{},
+		hits:   map[string]model.Hit{},
+	}
 }
 
 func (f *fakeStore) CreatePendingShare(_ context.Context, channelID string, blocksJSON []byte, fileIDs []string, expiresAt time.Time) (string, error) {
@@ -41,6 +48,15 @@ func (f *fakeStore) DeletePendingShare(_ context.Context, id string) error {
 	return nil
 }
 func (f *fakeStore) PurgeExpiredPendingShares(_ context.Context) error { return nil }
+func (f *fakeStore) Hydrate(_ context.Context, keys []model.MessageKey) ([]model.Hit, error) {
+	out := make([]model.Hit, 0, len(keys))
+	for _, k := range keys {
+		if h, ok := f.hits[k.ChannelID+"/"+k.TS]; ok {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
 func (f *fakeStore) FileByID(_ context.Context, id string) (*model.FileRow, error) {
 	return f.files[id], nil
 }
@@ -151,13 +167,24 @@ func TestHandleDMIgnoresOwnEcho(t *testing.T) {
 
 func TestHandleBlockActionsShareToChannel(t *testing.T) {
 	store := newFakeStore()
+	// Seed a hit so Hydrate returns something meaningful at share time.
+	store.hits["C1/1.0"] = model.Hit{
+		MessageRow:  model.MessageRow{ChannelID: "C1", TS: "1.0", Text: "hello"},
+		AuthorName:  "Rukmini",
+		ChannelName: "technical",
+	}
 	store.files["F1"] = &model.FileRow{
 		FileRef:       model.FileRef{ID: "F1", Name: "a.txt", Size: 5},
 		StorageURI:    "gs://b/F1",
 		DownloadState: "stored",
 	}
-	blocks, _ := json.Marshal([]slack.Block{})
-	id, _ := store.CreatePendingShare(context.Background(), "C1", blocks, []string{"F1"}, time.Now().Add(time.Hour))
+	// Stage a share payload in the new format (query + hit keys), matching
+	// what HandleAppMention writes today.
+	payload, _ := json.Marshal(sharePayload{
+		Query: "hi",
+		Keys:  []model.MessageKey{{ChannelID: "C1", TS: "1.0"}},
+	})
+	id, _ := store.CreatePendingShare(context.Background(), "C1", payload, []string{"F1"}, time.Now().Add(time.Hour))
 	api := &fakeAPI{}
 	up := &fakeUploader{}
 	h := NewHandler(nil, store, fakeBlobReader{}, up, api, nil, Identity{UserID: "UBOT"}, 10, 3)
@@ -176,6 +203,33 @@ func TestHandleBlockActionsShareToChannel(t *testing.T) {
 	}
 	if len(store.shares) != 0 {
 		t.Errorf("expected share deleted, got %d", len(store.shares))
+	}
+}
+
+// TestShareBlocksReencode guards against the interface-marshaling bug we saw
+// in prod: json.Marshal([]slack.Block{...}) succeeds, but the inverse
+// json.Unmarshal into []slack.Block fails because Block is an interface.
+// The current handler avoids this by staging keys+query instead of blocks
+// and re-rendering at share time; this test just codifies the invariant so
+// we don't regress by reintroducing block staging.
+func TestShareEncodedPayloadIsRoundTrippable(t *testing.T) {
+	in := sharePayload{
+		Query: "what did we decide about DrugBank",
+		Keys: []model.MessageKey{
+			{ChannelID: "C1", TS: "1.0"},
+			{ChannelID: "C2", TS: "2.5"},
+		},
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out sharePayload
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("round-trip failed: %v", err)
+	}
+	if out.Query != in.Query || len(out.Keys) != 2 || out.Keys[1].TS != "2.5" {
+		t.Errorf("round-trip mismatch: %+v", out)
 	}
 }
 

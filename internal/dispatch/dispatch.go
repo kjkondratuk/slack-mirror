@@ -156,6 +156,14 @@ func Dispatch(channelID string, ev *slackevents.MessageEvent, f Filter) (model.A
 	if f.SelfBotID != "" && ev.BotID == f.SelfBotID {
 		return model.Action{Kind: model.ActionSkip, ChannelID: channelID, TS: ev.TimeStamp}, nil
 	}
+	// User messages that address the bot (@mention query) are handled via the
+	// app_mention event path (ephemeral reply); we don't archive them. Mention
+	// can appear anywhere in the text — mid-sentence, at the end — so use
+	// Contains, not HasPrefix. Without this, semantic search finds the user's
+	// query as the nearest neighbor to itself and returns it as the top hit.
+	if f.SelfUserID != "" && strings.Contains(ev.Text, "<@"+f.SelfUserID+">") {
+		return model.Action{Kind: model.ActionSkip, ChannelID: channelID, TS: ev.TimeStamp}, nil
+	}
 
 	switch ev.SubType {
 	case subtypeDeleted:

@@ -211,6 +211,35 @@ func TestDispatchDropsSelfAuthoredMessages(t *testing.T) {
 	}
 }
 
+func TestDispatchSkipsUserMessagesContainingBotMention(t *testing.T) {
+	f := Filter{SelfUserID: "UBOT"}
+	cases := []struct {
+		name string
+		text string
+		want model.ActionKind
+	}{
+		{"mention at start", "<@UBOT> what did we decide about X", model.ActionSkip},
+		{"mention in middle", "hey <@UBOT> can you find that convo about Y", model.ActionSkip},
+		{"mention at end of question", "who said what about the launch <@UBOT>", model.ActionSkip},
+		{"no bot mention (normal message)", "hey team, let's ship on Friday", model.ActionUpsert},
+		{"different user's mention (@Alice from Bob)", "great work <@UALICE> thanks", model.ActionUpsert},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := &slackevents.MessageEvent{
+				Channel: "C1", TimeStamp: "10.0", User: "UHUMAN", Text: tc.text,
+			}
+			act, err := Dispatch("C1", ev, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if act.Kind != tc.want {
+				t.Errorf("text=%q got %v want %v", tc.text, act.Kind, tc.want)
+			}
+		})
+	}
+}
+
 func TestDispatchMessageDeleted(t *testing.T) {
 	ev := &slackevents.MessageEvent{
 		Channel:          "C1",
