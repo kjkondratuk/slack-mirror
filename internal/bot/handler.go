@@ -24,14 +24,30 @@ type Engine interface {
 	Answer(ctx context.Context, userQuery string, topN int) ([]model.Hit, error)
 }
 
-// Store is the persistence surface the handler needs for staged shares and
-// file lookup on button click.
+// Store is the persistence surface the handler needs for staged shares,
+// re-hydration of hits at share time, and file lookup on button click.
 type Store interface {
-	CreatePendingShare(ctx context.Context, channelID string, blocksJSON []byte, fileIDs []string, expiresAt time.Time) (string, error)
+	CreatePendingShare(ctx context.Context, channelID string, payloadJSON []byte, fileIDs []string, expiresAt time.Time) (string, error)
 	GetPendingShare(ctx context.Context, id string) (*model.PendingShare, error)
 	DeletePendingShare(ctx context.Context, id string) error
 	PurgeExpiredPendingShares(ctx context.Context) error
+	Hydrate(ctx context.Context, keys []model.MessageKey) ([]model.Hit, error)
 	FileByID(ctx context.Context, id string) (*model.FileRow, error)
+}
+
+// sharePayload is what we stage in pending_shares.blocks_json between the
+// @mention (ephemeral response with Share button) and the button click.
+//
+// We deliberately do NOT store rendered []slack.Block here — slack.Block is
+// an interface, so json.Unmarshal([]byte(...), &[]slack.Block{}) can't pick
+// the right concrete types on the way back and errors out with
+// "cannot unmarshal object into Go value of type slack.Block". Storing the
+// query + hit keys and re-hydrating on click is both simpler and gives us
+// a nice side-effect: the shared post reflects any edits/deletes that
+// landed between mention time and share time.
+type sharePayload struct {
+	Query string             `json:"query"`
+	Keys  []model.MessageKey `json:"keys"`
 }
 
 // Slack is the subset of slack.Client used by the handler. Kept narrow for
@@ -73,10 +89,15 @@ func (h *Handler) HandleAppMention(ctx context.Context, ev *slackevents.AppMenti
 	if err != nil {
 		h.log.Warn("engine.Answer", "err", err)
 	}
-	dmBlocks := BuildResponse(query, hits, false, "")
-	dmBlocksJSON, _ := json.Marshal(dmBlocks)
+	// Stage keys + query for the Share button; blocks are re-rendered on click
+	// (see sharePayload doc for why we don't stage pre-rendered blocks).
+	keys := make([]model.MessageKey, 0, len(hits))
+	for _, hit := range hits {
+		keys = append(keys, model.MessageKey{ChannelID: hit.ChannelID, TS: hit.TS})
+	}
+	payload, _ := json.Marshal(sharePayload{Query: query, Keys: keys})
 	fileIDs := collectFileIDs(hits)
-	shareID, err := h.store.CreatePendingShare(ctx, ev.Channel, dmBlocksJSON, fileIDs, time.Now().Add(24*time.Hour))
+	shareID, err := h.store.CreatePendingShare(ctx, ev.Channel, payload, fileIDs, time.Now().Add(24*time.Hour))
 	if err != nil {
 		return fmt.Errorf("create pending share: %w", err)
 	}
@@ -124,7 +145,17 @@ func (h *Handler) HandleBlockActions(ctx context.Context, cb *slack.InteractionC
 	act := cb.ActionCallback.BlockActions[0]
 	switch act.ActionID {
 	case "dismiss":
-		// Ephemeral messages self-dismiss on click; nothing to do here.
+		// Ephemeral messages do NOT self-dismiss on button click. To actually
+		// remove the ephemeral, we POST {"delete_original": true} to the
+		// interaction's response_url. slack.PostWebhook wraps that.
+		if cb.ResponseURL == "" {
+			return nil
+		}
+		if err := slack.PostWebhook(cb.ResponseURL, &slack.WebhookMessage{
+			DeleteOriginal: true,
+		}); err != nil {
+			h.log.Warn("dismiss delete_original", "err", err)
+		}
 		return nil
 	case "share_to_channel":
 		id := strings.TrimPrefix(act.Value, "share:")
@@ -132,11 +163,16 @@ func (h *Handler) HandleBlockActions(ctx context.Context, cb *slack.InteractionC
 		if err != nil || share == nil {
 			return fmt.Errorf("pending share not found: %s", id)
 		}
-		var blocks []slack.Block
-		if err := json.Unmarshal(share.BlocksJSON, &blocks); err != nil {
-			return fmt.Errorf("decode blocks: %w", err)
+		var payload sharePayload
+		if err := json.Unmarshal(share.BlocksJSON, &payload); err != nil {
+			return fmt.Errorf("decode share payload: %w", err)
 		}
-		// Attribution footer added at share time so viewers see who shared.
+		hits, err := h.store.Hydrate(ctx, payload.Keys)
+		if err != nil {
+			return fmt.Errorf("hydrate share hits: %w", err)
+		}
+		blocks := BuildResponse(payload.Query, hits, false, "")
+		// Attribution footer so viewers see who shared this into the channel.
 		blocks = append(blocks, slack.NewContextBlock("",
 			slack.NewTextBlockObject("mrkdwn",
 				fmt.Sprintf("_shared by <@%s>_", cb.User.ID), false, false)))

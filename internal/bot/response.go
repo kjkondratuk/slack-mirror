@@ -38,20 +38,34 @@ func BuildResponse(userQuery string, hits []model.Hit, ephemeral bool, shareValu
 
 func BuildHitBlocks(h model.Hit) []slack.Block {
 	var out []slack.Block
-	// Thread parent context, if any.
+	// Thread parent context, if any. The parent's author isn't resolved by
+	// Hydrate (it's a raw MessageRow), so we don't try to name them — just show
+	// the timestamp + body as context. Avoids the earlier bug of labeling the
+	// parent with the *reply's* author name.
 	if h.ThreadParent != nil {
 		out = append(out, slack.NewContextBlock("",
 			slack.NewTextBlockObject("mrkdwn",
-				fmt.Sprintf("↳ replying to _%s_ · %s: %s",
-					escape(h.AuthorName), h.ThreadParent.PostedAt.Format("Jan 2, 3:04 PM"),
+				fmt.Sprintf("↳ in reply to %s: %s",
+					h.ThreadParent.PostedAt.Format("Jan 2, 3:04 PM"),
 					truncate(h.ThreadParent.Text, 200)),
 				false, false)))
 	}
-	// Header line: author + channel + timestamp.
+	// Header line: author + channel + timestamp. Fall back gracefully when
+	// Hydrate returned an empty AuthorName (unknown user_id, or NULL user_id
+	// on system/bot messages) so the header doesn't render as literal "**"
+	// (Slack's bold syntax around an empty string).
+	authorLabel := h.AuthorName
+	if authorLabel == "" {
+		if h.UserID != "" {
+			authorLabel = h.UserID
+		} else {
+			authorLabel = "unknown"
+		}
+	}
 	out = append(out, slack.NewContextBlock("",
 		slack.NewTextBlockObject("mrkdwn",
 			fmt.Sprintf("*%s* in #%s · %s",
-				escape(h.AuthorName), escape(h.ChannelName), h.PostedAt.Format("Jan 2, 2006 · 3:04 PM")),
+				escape(authorLabel), escape(h.ChannelName), h.PostedAt.Format("Jan 2, 2006 · 3:04 PM")),
 			false, false)))
 	// Verbatim body — split into <=3000-char chunks to fit Slack section limit.
 	for _, chunk := range chunkText("> "+prefixEachLine(h.Text, "> "), 2900) {
